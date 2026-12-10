@@ -1,0 +1,14 @@
+=== BÁO CÁO DEBUG HỆ THỐNG ===
+Thời lượng (GUIDED): 69.3s | Số khung: 640 | Pipeline FPS TB: 9.2 | Infer FPS (1/mean): 10.9 | Chế độ ghi: CHỈ KHI GUIDED
+Infer (ms)                   n=640    mean=   91.5  p50=   85.8  p95=  125.6  max=  130.8
+Capture->bbox (ms)           n=640    mean=  114.0  p50=  108.4  p95=  148.5  max=  153.2
+Capture->cmd sent (ms)       n=640    mean=  114.2  p50=  108.6  p95=  148.8  max=  153.4
+Cmd->drone response (ms)     n=15     mean=  353.0  p50=  382.7  p95=  465.3  max=  495.0
+E2E capture->response (ms)   n=15     mean=  476.0  p50=  500.4  p95=  598.6  max=  638.4
+Phản hồi lệnh không bắt được (timeout): 0
+Mất track ID khóa: 0 | Nghi đổi ID: 0 | Tự bắt lại (RE-ACQ): 0 | ID duy nhất: 1
+Trạng thái khi khóa (630 khung): TRACK 100.0% | COAST 0.0% | HOLD 0.0%
+Tỷ lệ mất người khi khóa (n_det=0): 0/630 khung (0.0%) | Mất bám (COAST+HOLD): 0.0%
+Đồng bộ đồng hồ: OK, RTT min 1.84 ms | Tần số nhận ATTITUDE TB: 50.0 Hz (3467 gói)
+Số bước yaw đo được: 6
+  Rise TB 3.68s | Settling TB 5.15s | Overshoot TB 31.2% (max 59.2%) | Yaw overshoot TB 5.3°

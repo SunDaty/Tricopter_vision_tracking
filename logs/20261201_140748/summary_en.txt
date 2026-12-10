@@ -1,0 +1,15 @@
+=== FLIGHT REPORT SUMMARY: 20261201_140748 ===
+Duration (GUIDED) : 69.3 s | Frames: 640
+Processing Speed  : Infer FPS = 10.93 | Loop/Pipeline FPS = 9.24
+Inference (ms)    : mean=91.47 | P50=85.78 | P95=125.63 | max=130.83
+Capture Age (ms)  : mean=22.48 | P50=22.63 | P95=24.63 | max=26.75
+Capture->BBox (ms): mean=113.95 | P50=108.39 | P95=148.50 | max=153.21
+Capture->Cmd (ms) : mean=114.25 | P50=108.65 | P95=148.79 | max=153.38
+Cmd->Response (ms): n=15 | mean=353.0 | P50=382.7 | P95=465.3 | max=495.0
+E2E Cap->Resp (ms): n=15 | mean=476.0 | P50=500.4 | P95=598.6 | max=638.4
+Tracking Quality  : Locked=630 frames | TRACK=630 (100.0%) | COAST+HOLD=0 (0.00%)
+ID / Det Loss     : n_det==0=0/630 (0.00%) | lock_loss=0 | ID switches=0 | RE-ACQ=0 | Unique IDs=1
+Full-Flight Yaw   : Ref span=95.3 deg | Bias=+0.02 deg | MAE=8.40 deg | RMSE=10.63 deg
+Step Window       : [51.19s .. 57.69s] (e0=-21.9 deg -> end=-3.7 deg, RMSE=7.83 deg)
+Dynamic Window    : [11.15s .. 29.10s] (ref_span=92.4 deg, MAE=10.10 deg, RMSE=11.88 deg)
+Telemetry Sync    : TIMESYNC RTT min=1.84 ms | ATTITUDE=50.0 Hz

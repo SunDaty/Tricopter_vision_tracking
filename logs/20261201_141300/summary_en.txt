@@ -1,0 +1,16 @@
+REFINED FLIGHT FIGURE NOTES — 20261201_141300
+Yaw-valid frames: 534/638; omitted non-tracking frames: 104.
+Yaw plot deadband: ±1.74 deg (15 px entry threshold); shown as three dashed lines.
+Yaw settling criterion: tracking error within ±3.02 deg (26 px exit threshold) continuously for at least 0.5 s.
+Yaw settled interval 1: 25.50–26.00 s elapsed; mean actual yaw=-64.95 deg; mean reference=-65.98 deg; mean error=1.03 deg.
+Yaw settled interval 2: 26.70–27.20 s elapsed; mean actual yaw=-62.60 deg; mean reference=-62.87 deg; mean error=0.28 deg.
+Yaw settled interval 3: 51.85–52.45 s elapsed; mean actual yaw=-155.66 deg; mean reference=-156.24 deg; mean error=0.58 deg.
+Pitch stability criterion: each rolling 1-s window has peak-to-peak pitch variation ≤2 deg; pitch target is not recorded.
+Pitch stable candidate 1: 5.30–6.40 s elapsed; mean pitch=-2.60 deg.
+Pitch stable candidate 2: 7.50–9.30 s elapsed; mean pitch=-1.66 deg.
+Pitch stable candidate 3: 13.20–14.80 s elapsed; mean pitch=-1.93 deg.
+Pitch stable candidate 4: 43.70–44.85 s elapsed; mean pitch=-2.35 deg.
+Pitch stable candidate 5: 59.25–60.45 s elapsed; mean pitch=3.50 deg.
+Yaw and X-axis plots omit non-tracking intervals and compress their time axis; the pitch plot retains elapsed time because pitch telemetry is complete.
+X-axis command is not measured vehicle speed; bbox height is a visual scale proxy, not metric distance.
+Original missing yaw-data spans (elapsed time): 0.00–0.85s, 3.90–9.30s, 11.60–15.70s
