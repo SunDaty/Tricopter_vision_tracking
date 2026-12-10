@@ -31,6 +31,8 @@ class TelemetryStats:
     in_deadband: bool = False
     flight_mode: str = ""
     is_armed: bool = False
+    ctrl_mode: str = "PD"
+    mpc_solve_ms: float = 0.0
 
 class TrackingVisualizer:
     """
@@ -178,7 +180,7 @@ class TrackingVisualizer:
         elif stats.state == "COAST":
             status_text = (
                 f"STATUS: COAST #{stats.locked_id} "
-                f"({stats.occlusion_elapsed_s:.1f}s) - Predicting"
+                f"({stats.occlusion_elapsed_s:.1f}s) [{stats.ctrl_mode}]"
             )
             status_color = (0, 180, 255)
         elif stats.state == "SEARCH_HOLD" or stats.error_x_px is None:
@@ -188,11 +190,13 @@ class TrackingVisualizer:
             )
             status_color = (0, 140, 255)
         else:
-            status_text = f"STATUS: TRACK #{stats.locked_id}"
+            status_text = f"STATUS: TRACK #{stats.locked_id} [{stats.ctrl_mode}]"
+            if stats.ctrl_mode == "MPC" and stats.mpc_solve_ms > 0.0:
+                status_text += f" {stats.mpc_solve_ms:.1f}ms"
             if stats.in_deadband:
-                status_text += " [DEADBAND]"
+                status_text += " [DB]"
             if stats.reacquire_count > 0:
-                status_text += f" | RE-ACQ:{stats.reacquire_count}"
+                status_text += f" | R:{stats.reacquire_count}"
             status_color = (0, 255, 0)
 
         cv2.rectangle(frame, (0, 0), (self.frame_width, 26), (20, 20, 20), -1)

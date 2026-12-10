@@ -21,12 +21,13 @@ detector:
   ncnn_threads: 2
 
 tracker:
+  controller: pd               # pd | mpc (mặc định pd an toàn cho phần cứng thật)
   yaw_kp: 0.08                 # giữ nguyên khóa cũ (deg/s trên mỗi pixel tương đương)
   yaw_kd: 0.0                  # giữ nguyên khóa cũ (đặt 0 tránh khuếch đại nhiễu bbox)
   yaw_deadband_px: 15.0        # giữ nguyên khóa cũ (ngưỡng vào vùng chết)
   yaw_deadband_exit_px: 26.0   # ngưỡng thoát vùng chết (Hysteresis Deadband)
-  max_yaw_rate: 20.0           # giữ nguyên khóa cũ (deg/s)
-  max_yaw_accel: 60.0          # giới hạn gia tốc lệnh yaw (deg/s^2)
+  max_yaw_rate: 40.0           # giữ nguyên khóa cũ (deg/s)
+  max_yaw_accel: 120.0          # giới hạn gia tốc lệnh yaw (deg/s^2)
   latency_comp: true
   coast_timeout: 0.6
   dist_kp: 1.6
@@ -37,6 +38,35 @@ tracker:
   max_vx_decel: 2.5
   height_ema_alpha: 0.55
   lost_timeout: 3.0
+  mpc:
+    Ts: 0.08
+    horizon: 15
+    model:
+      K: 1.02
+      wn: 5.78
+      zeta: 1.00
+      delay_s: 0.13
+    weights:
+      q_e: 1.0
+      q_r: 0.12
+      r_u: 0.08
+      s_du: 0.80
+      P_N: 5.0
+    solver:
+      rho: 0.0                   # 0.0 = tự động chọn theo phổ trị riêng của H
+      max_iter: 120
+      eps: 1.0e-4
+    distance:
+      Ts: 0.10
+      horizon: 12
+      tau_v: 0.45
+      K_v: 1.0
+      delay_s: 0.15
+      q_z: 2.2
+      q_v: 0.15
+      r_u: 0.10
+      s_du: 0.60
+      P_N: 5.0
   reacquire:
     enabled: true
     max_bearing_deg: 12.0

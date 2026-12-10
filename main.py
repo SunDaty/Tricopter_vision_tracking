@@ -26,6 +26,7 @@ _LEGACY_FLAGS = {
     "--auto-lock", "--no-auto-lock", "--lost-timeout", "--headless", "--gui",
     "--web", "--no-web", "--port", "--hud-mode", "--no-ego-comp",
     "--no-latency-comp", "--debug-dir", "--hfov", "--dry-run-mavlink",
+    "--controller",
 }
 
 

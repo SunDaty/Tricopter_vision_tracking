@@ -5,7 +5,7 @@
 Hệ thống nhận diện và bám theo mục tiêu (con người) theo thời gian thực dành cho **UAV Tricopter (ArduPilot / Pixhawk 6C)**. Mã nguồn được thiết kế dùng chung giữa môi trường **mô phỏng (Gazebo + SITL)** và **bay thực tế (Raspberry Pi 5 + Camera Module v3)**, chỉ thay đổi cấu hình qua tệp YAML.
 
 - **Nhận diện & bám mục tiêu:** Sử dụng **YOLOv8n (NCNN)** kết hợp **ByteTrack** có bù chuyển động quay của camera (*Ego-Motion Compensation*) và tự động bắt lại mục tiêu khi mất dấu tạm thời.
-- **Điều khiển UAV:** Giao tiếp với ArduPilot/Pixhawk 6C qua **MAVLink** (điều khiển góc quay Yaw, giữ khoảng cách và đọc telemetry `ATTITUDE`/`HEARTBEAT` để đảm bảo an toàn).
+- **Điều khiển UAV:** Giao tiếp với ArduPilot/Pixhawk 6C qua **MAVLink**, hỗ trợ bộ điều khiển **Linear MPC** vòng ngoài (kèm cơ chế tự động fallback về **PD** khi thiếu telemetry) và đọc `ATTITUDE`/`HEARTBEAT` để đảm bảo an toàn.
 - **Giám sát & tương tác:** Hỗ trợ xem trực tiếp và click chọn mục tiêu qua cửa sổ **OpenCV** (khi mô phỏng) hoặc **Web Dashboard Flask** (khi chạy trên Raspberry Pi 5).
 
 ---

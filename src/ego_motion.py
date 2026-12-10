@@ -69,6 +69,18 @@ class YawHistory:
         with self._lock:
             return self._buf[-1] if self._buf else None
 
+    def latest_rate(self, now: Optional[float] = None, max_age_s: float = 0.25) -> Optional[float]:
+        """Trả vận tốc góc yaw mới nhất (rad/s) nếu dữ liệu còn tươi trong max_age_s."""
+        cur = now if now is not None else time.monotonic()
+        with self._lock:
+            if not self._buf:
+                return None
+            t_last, _, w_last = self._buf[-1]
+            dt = cur - t_last
+            if dt <= max_age_s and dt >= -0.05:
+                return w_last
+            return None
+
     def yaw_at(self, t: float, max_extrap_s: float = 0.12) -> Optional[float]:
         """
         Nội suy tuyến tính góc yaw (rad, unwrapped) tại thời điểm t (monotonic).

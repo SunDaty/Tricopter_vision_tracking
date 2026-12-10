@@ -81,6 +81,8 @@ class TargetTracker:
         reacquire_hist_min_corr: float = 0.45,
         reacquire_grace_s: float = 0.08,
         single_person_fallback: bool = True,
+        controller: str = "pd",
+        mpc_cfg: Optional[dict] = None,
     ):
         self.frame_width = frame_width
         self.frame_height = frame_height
@@ -162,6 +164,33 @@ class TargetTracker:
         )
         self.yaw_slew = SlewRateLimiter(max_rate=max_yaw_accel)
 
+        ctrl = str(controller).strip().lower()
+        if ctrl not in ("pd", "mpc"):
+            raise ValueError(f"controller '{controller}' không hợp lệ. Chọn 'pd' hoặc 'mpc'.")
+        self.controller_type: str = ctrl
+        self.ctrl_mode: str = "MPC" if ctrl == "mpc" else "PD"
+        self.last_mpc_solve_ms: float = 0.0
+
+        if ctrl == "mpc":
+            from mpc import DistanceMPC, YawMPC
+
+            cfg_mpc = mpc_cfg or {}
+            self.yaw_mpc: Optional[YawMPC] = YawMPC.from_dict(
+                cfg_mpc,
+                u_max=self.max_yaw_rate,
+                a_max=max_yaw_accel,
+            )
+            self.dist_mpc: Optional[DistanceMPC] = DistanceMPC.from_dict(
+                cfg_mpc.get("distance"),
+                v_max=self.max_vx,
+                a_accel=self.max_vx_accel,
+                a_decel=self.max_vx_decel,
+                min_vx=self.min_vx,
+            )
+        else:
+            self.yaw_mpc = None
+            self.dist_mpc = None
+
     def reset(self):
         """Xóa mục tiêu đang khóa và đưa bộ điều khiển về trạng thái chờ (Hover)."""
         self.state = "IDLE"
@@ -185,6 +214,24 @@ class TargetTracker:
         self.yaw_deadband.reset()
         self.yaw_pid.reset()
         self.yaw_slew.reset(0.0)
+        self.last_mpc_solve_ms = 0.0
+        self.ctrl_mode = "MPC" if self.controller_type == "mpc" else "PD"
+        if self.yaw_mpc is not None:
+            self.yaw_mpc.reset(0.0)
+        if self.dist_mpc is not None:
+            self.dist_mpc.reset(0.0)
+
+    def reset_controllers_on_mode_entry(self):
+        """Xóa bộ nhớ điều khiển khi vừa chuyển vào chế độ GUIDED để tránh giật lệnh."""
+        self.yaw_slew.reset(0.0)
+        self.yaw_pid.reset()
+        self._current_vx = 0.0
+        self._last_vx_time = None
+        self.last_mpc_solve_ms = 0.0
+        if self.yaw_mpc is not None:
+            self.yaw_mpc.reset(0.0)
+        if self.dist_mpc is not None:
+            self.dist_mpc.reset(0.0)
 
     def _update_coexisting_ids(
         self,
@@ -240,6 +287,11 @@ class TargetTracker:
         self.yaw_deadband.reset()
         self.yaw_pid.reset()
         self.yaw_slew.reset(0.0)
+        self.last_mpc_solve_ms = 0.0
+        if self.yaw_mpc is not None:
+            self.yaw_mpc.reset(0.0)
+        if self.dist_mpc is not None:
+            self.dist_mpc.reset(0.0)
 
     def select_by_point(
         self,
@@ -464,6 +516,49 @@ class TargetTracker:
 
         return self._slew_vx_to(target_vx, now)
 
+    def _solve_yaw_with_fallback(
+        self,
+        e_deg: float,
+        omega_deg_s: float,
+        yawspeed_now: Optional[float],
+        can_use_mpc: bool,
+        current_time: float,
+        pd_raw: float,
+        snap_in_deadband: bool = False,
+    ) -> float:
+        """Tính lệnh yaw_rate bằng MPC (nếu đủ telemetry và hội tụ) hoặc tự động fallback sang PD."""
+        if can_use_mpc and self.yaw_mpc is not None and yawspeed_now is not None:
+            r_deg_s = math.degrees(yawspeed_now)
+            if snap_in_deadband and abs(r_deg_s) < 0.8 and abs(self.yaw_mpc.u_prev) < 0.5:
+                self.yaw_mpc.record_applied(0.0, current_time)
+                self.yaw_slew.reset(0.0, now=current_time)
+                self.ctrl_mode = "MPC"
+                self.last_mpc_solve_ms = 0.0
+                return 0.0
+
+            u_mpc, info = self.yaw_mpc.step(e_deg, r_deg_s, omega_deg_s, now=current_time)
+            if info.converged and math.isfinite(u_mpc):
+                self.yaw_slew.reset(u_mpc, now=current_time)
+                self.ctrl_mode = "MPC"
+                self.last_mpc_solve_ms = info.solve_ms
+                return u_mpc
+
+            yaw_rate = self.yaw_slew.step(pd_raw, now=current_time)
+            self.yaw_mpc.record_applied(yaw_rate, current_time)
+            self.ctrl_mode = "PD-FB"
+            self.last_mpc_solve_ms = info.solve_ms
+            return yaw_rate
+
+        yaw_rate = self.yaw_slew.step(pd_raw, now=current_time)
+        self.last_mpc_solve_ms = 0.0
+        if self.controller_type == "mpc":
+            self.ctrl_mode = "PD-FB"
+            if self.yaw_mpc is not None:
+                self.yaw_mpc.record_applied(yaw_rate, current_time)
+        else:
+            self.ctrl_mode = "PD"
+        return yaw_rate
+
     def update(
         self,
         detections: list[DetectedPerson],
@@ -471,10 +566,13 @@ class TargetTracker:
         frame: Optional[np.ndarray] = None,
         psi_capture: Optional[float] = None,
         psi_now: Optional[float] = None,
+        yawspeed_now: Optional[float] = None,
     ) -> tuple[ControlCommand, Optional[DetectedPerson]]:
         """
         Cập nhật danh sách phát hiện ở frame hiện tại và tính lệnh điều khiển (vx, yaw_rate).
         - Có bù độ trễ bằng (psi_capture, psi_now) nếu latency_comp=True và có telemetry yaw.
+        - Khi controller='mpc': dùng YawMPC (+ DistanceMPC nếu max_vx > 0), tự động fallback
+          sang PD ('PD-FB') nếu telemetry thiếu/cũ hoặc solver không hội tụ.
         - Khi mất ID: thử RE-ACQUIRE trước, nếu vẫn chưa thấy thì COAST mượt trong `coast_timeout`,
           sau đó giảm về 0 (SEARCH_HOLD) và chỉ hủy khóa sau `lost_timeout`.
         """
@@ -482,6 +580,17 @@ class TargetTracker:
         self.last_reacquired = None
         self.last_lost_id = None
         self.predicted_x_px = None
+        self.last_mpc_solve_ms = 0.0
+
+        can_use_mpc = (
+            self.controller_type == "mpc"
+            and self.yaw_mpc is not None
+            and self.latency_comp
+            and psi_capture is not None
+            and psi_now is not None
+            and yawspeed_now is not None
+            and math.isfinite(yawspeed_now)
+        )
 
         if self.locked_id is None:
             if self.auto_lock and detections:
@@ -499,13 +608,17 @@ class TargetTracker:
             else:
                 self.state = "IDLE"
                 self.last_error_deg_now = None
+                self.ctrl_mode = "MPC" if self.controller_type == "mpc" else "PD"
+                if self.yaw_mpc is not None:
+                    self.yaw_mpc.record_applied(0.0, current_time)
+                if self.dist_mpc is not None:
+                    self.dist_mpc.record_applied(0.0, current_time)
                 return ControlCommand(), None
 
         target = next((d for d in detections if d.track_id == self.locked_id), None)
 
         if target is None:
             elapsed = self.get_occlusion_elapsed(now=current_time)
-            # 1. Thử tự bắt lại mục tiêu nếu ByteTrack đổi ID (sau grace period chống ping-pong)
             reacq = self._try_reacquire(detections, elapsed, current_time, frame, psi_capture)
             if reacq is not None:
                 old_id = self.locked_id
@@ -517,16 +630,15 @@ class TargetTracker:
         if target is None:
             elapsed = self.get_occlusion_elapsed(now=current_time)
 
-            # 2. Quá lost_timeout -> tự động hủy khóa về IDLE
             if elapsed > self.lost_timeout:
                 self.last_lost_id = self.locked_id
                 self.reset()
                 return ControlCommand(), None
 
-            # Phanh mượt vx về 0 theo max_vx_decel (không giật bậc thang)
             vx_brake = self._slew_vx_to(0.0, current_time)
+            if self.dist_mpc is not None:
+                self.dist_mpc.record_applied(vx_brake, current_time)
 
-            # 3. COAST: giữ lệnh hướng về vị trí dự đoán và suy giảm dần về 0 (không giật on/off)
             if elapsed <= self.coast_timeout and self._theta_target is not None:
                 self.state = "COAST"
                 theta_pred = self._theta_target + self._omega_person * elapsed
@@ -541,11 +653,20 @@ class TargetTracker:
                 eq_err_px = self.projector.angle_rad_to_eq_px(err_rad)
                 eff_err = self.yaw_deadband.apply(eq_err_px)
                 decay = max(0.0, 1.0 - elapsed / max(1e-3, self.coast_timeout))
-                raw_yaw = max(-self.max_yaw_rate, min(self.max_yaw_rate, self.yaw_kp * eff_err * decay))
-                yaw_rate = self.yaw_slew.step(raw_yaw, now=current_time)
+                pd_raw = max(-self.max_yaw_rate, min(self.max_yaw_rate, self.yaw_kp * eff_err * decay))
+                e_coast = 0.0 if self.yaw_deadband.in_deadband else (self.last_error_deg_now * decay)
+                om_coast = 0.0 if self.yaw_deadband.in_deadband else (math.degrees(self._omega_person) * decay)
+                yaw_rate = self._solve_yaw_with_fallback(
+                    e_deg=e_coast,
+                    omega_deg_s=om_coast,
+                    yawspeed_now=yawspeed_now,
+                    can_use_mpc=can_use_mpc,
+                    current_time=current_time,
+                    pd_raw=pd_raw,
+                    snap_in_deadband=self.yaw_deadband.in_deadband,
+                )
                 return ControlCommand(vx=vx_brake, vy=0.0, vz=0.0, yaw_rate=yaw_rate), None
 
-            # 4. SEARCH_HOLD: quá coast_timeout nhưng chưa quá lost_timeout -> giảm mượt về 0
             self.state = "SEARCH_HOLD"
             self.yaw_pid.reset()
             self.last_error_deg_now = None
@@ -556,7 +677,15 @@ class TargetTracker:
                     else (psi_capture if (self._theta_has_telem and psi_capture is not None) else 0.0)
                 )
                 self.predicted_x_px = self.projector.bearing_to_px(self._theta_target, psi_ref)
-            yaw_rate = self.yaw_slew.step(0.0, now=current_time)
+            yaw_rate = self._solve_yaw_with_fallback(
+                e_deg=0.0,
+                omega_deg_s=0.0,
+                yawspeed_now=yawspeed_now,
+                can_use_mpc=can_use_mpc,
+                current_time=current_time,
+                pd_raw=0.0,
+                snap_in_deadband=True,
+            )
             return ControlCommand(vx=vx_brake, vy=0.0, vz=0.0, yaw_rate=yaw_rate), None
 
         # --- TRẠNG THÁI TRACK ---
@@ -576,7 +705,6 @@ class TargetTracker:
         else:
             self._update_appearance(target, frame)
 
-        # Cập nhật góc phương vị thế giới của mục tiêu (re-anchor sạch khi telemetry mới xuất hiện/mất)
         has_telem = self.latency_comp and psi_capture is not None
         psi_c = psi_capture if has_telem else 0.0
         theta_meas = self.projector.px_to_bearing(target.center[0], psi_c)
@@ -598,7 +726,6 @@ class TargetTracker:
             self._theta_target = self._theta_target + self.bearing_ema_alpha * d_theta
         self._last_theta_time = current_time
 
-        # 1. Tính tốc độ góc quay Yaw (deg/s) có bù độ trễ + Hysteresis + Slew-Rate Limiter
         if has_telem and psi_now is not None:
             err_rad = wrap_angle_rad(self._theta_target - psi_now)
             eq_err_px = self.projector.angle_rad_to_eq_px(err_rad)
@@ -610,14 +737,53 @@ class TargetTracker:
         eff_err = self.yaw_deadband.apply(eq_err_px)
         if eff_err == 0.0:
             self.yaw_pid.reset()
-            raw_yaw = 0.0
+            pd_raw = 0.0
         else:
-            raw_yaw = self.yaw_pid.compute(eff_err, now=current_time)
-        yaw_rate = self.yaw_slew.step(raw_yaw, now=current_time)
+            pd_raw = self.yaw_pid.compute(eff_err, now=current_time)
 
-        # 2. Tính vận tốc Tiến/Lùi Vx (m/s) mượt, độ trễ thấp & có Yaw-Priority Scaling
+        in_db = self.yaw_deadband.in_deadband
+        e_mpc_deg = 0.0 if in_db else float(self.last_error_deg_now)
+        om_mpc_deg = 0.0 if in_db else math.degrees(self._omega_person)
+        yaw_rate = self._solve_yaw_with_fallback(
+            e_deg=e_mpc_deg,
+            omega_deg_s=om_mpc_deg,
+            yawspeed_now=yawspeed_now,
+            can_use_mpc=can_use_mpc,
+            current_time=current_time,
+            pd_raw=pd_raw,
+            snap_in_deadband=in_db,
+        )
+
         cur_h = self._compute_effective_height(target)
-        vx = self._compute_smooth_vx(cur_h, now=current_time, abs_yaw_err_px=abs(eq_err_px))
+        if (
+            self.controller_type == "mpc"
+            and self.dist_mpc is not None
+            and self.max_vx > 0.0
+            and self.ref_height_px is not None
+            and cur_h > 1.0
+        ):
+            if cur_h <= self.ref_height_px:
+                dist_err = (self.ref_height_px / cur_h) - 1.0
+            else:
+                dist_err = -((cur_h / self.ref_height_px) - 1.0)
+            z_mpc = (
+                0.0
+                if abs(dist_err) <= self.dist_deadband_ratio
+                else math.copysign(abs(dist_err) - self.dist_deadband_ratio, dist_err)
+            )
+            vx_mpc, d_info = self.dist_mpc.step(
+                z_mpc, now=current_time, abs_yaw_err_px=abs(eq_err_px)
+            )
+            if d_info.converged and math.isfinite(vx_mpc):
+                vx = vx_mpc
+                self._current_vx = vx
+                self._last_vx_time = current_time
+                self.last_mpc_solve_ms += d_info.solve_ms
+            else:
+                vx = self._compute_smooth_vx(cur_h, now=current_time, abs_yaw_err_px=abs(eq_err_px))
+                self.dist_mpc.record_applied(vx, current_time)
+        else:
+            vx = self._compute_smooth_vx(cur_h, now=current_time, abs_yaw_err_px=abs(eq_err_px))
 
         return ControlCommand(vx=vx, vy=0.0, vz=0.0, yaw_rate=yaw_rate), target
 

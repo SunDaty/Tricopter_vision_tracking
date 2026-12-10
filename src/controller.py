@@ -130,9 +130,9 @@ class SlewRateLimiter:
     def value(self) -> float:
         return self._value
 
-    def reset(self, value: float = 0.0):
+    def reset(self, value: float = 0.0, now: Optional[float] = None):
         self._value = float(value)
-        self._last_time = None
+        self._last_time = float(now) if now is not None else None
 
     def step(self, target: float, now: Optional[float] = None) -> float:
         current_time = now if now is not None else time.monotonic()

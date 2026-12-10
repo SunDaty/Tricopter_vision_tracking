@@ -122,6 +122,8 @@ class DroneTrackerApp:
             reacquire_hist_min_corr=float(reacq_cfg.get("hist_min_corr", 0.45)),
             reacquire_grace_s=float(reacq_cfg.get("grace_s", 0.08)),
             single_person_fallback=bool(reacq_cfg.get("single_person_fallback", True)),
+            controller=str(trk_cfg.get("controller", "pd")),
+            mpc_cfg=trk_cfg.get("mpc"),
         )
 
         if debug:
@@ -209,9 +211,12 @@ class DroneTrackerApp:
             self._select_target_at(x, y)
 
     def _print_startup_summary(self):
+        ctrl_desc = self.tracker.controller_type.upper()
+        if self.tracker.yaw_mpc is not None:
+            ctrl_desc += f" (N={self.tracker.yaw_mpc.N}, Ts={self.tracker.yaw_mpc.Ts:.2f}s)"
         print(
             "=== KHỞI ĐỘNG HỆ THỐNG BÁM MỤC TIÊU ===\n"
-            f"  Profile: {self.cfg.get('profile')} | Mode: {self.mode} | "
+            f"  Profile: {self.cfg.get('profile')} | Mode: {self.mode} | Ctrl: {ctrl_desc} | "
             f"MAVLink: {self.mavlink.control_method} (telem={self.mavlink.telemetry_enabled}@{self.mavlink.attitude_hz}Hz)\n"
             f"  Yaw: kp={self.tracker.yaw_kp}, kd={self.tracker.yaw_kd}, "
             f"db={self.tracker.yaw_deadband_px:.0f}/{self.tracker.yaw_deadband_exit_px:.0f}px, "
@@ -241,8 +246,7 @@ class DroneTrackerApp:
                 cur_guided = self.mavlink.is_guided
                 if cur_guided and not self._was_guided:
                     with self._tracker_lock:
-                        self.tracker.yaw_slew.reset(0.0)
-                        self.tracker.yaw_pid.reset()
+                        self.tracker.reset_controllers_on_mode_entry()
                     print(f"[*] [MODE] Đã chuyển sang {self.mavlink.flight_mode} -> reset trạng thái lệnh yaw.")
                 self._was_guided = cur_guided
 
@@ -270,8 +274,9 @@ class DroneTrackerApp:
                 infer_end = time.monotonic()
                 infer_latency_ms = (infer_end - infer_start) * 1000.0
 
-                # 2. Lấy góc yaw hiện tại (bù độ trễ ảnh->lệnh) và tính lệnh điều khiển
+                # 2. Lấy góc yaw và vận tốc yaw hiện tại (bù độ trễ ảnh->lệnh + MPC) và tính lệnh điều khiển
                 psi_now = self.mavlink.yaw_history.latest(infer_end)
+                yawspeed_now = self.mavlink.yaw_history.latest_rate(infer_end)
                 with self._tracker_lock:
                     self._latest_detections = detections
                     self._latest_frame = frame  # Luôn giữ frame gốc sạch (không bị HUD vẽ đè)
@@ -282,6 +287,7 @@ class DroneTrackerApp:
                         frame=frame,
                         psi_capture=psi_cap,
                         psi_now=psi_now,
+                        yawspeed_now=yawspeed_now,
                     )
                     locked_id = self.tracker.locked_id
                     ref_h = self.tracker.ref_height_px
@@ -295,6 +301,8 @@ class DroneTrackerApp:
                     lost_id = self.tracker.last_lost_id
                     pred_x_px = self.tracker.predicted_x_px
                     in_deadband = self.tracker.yaw_deadband.in_deadband
+                    ctrl_mode = self.tracker.ctrl_mode
+                    mpc_ms = self.tracker.last_mpc_solve_ms
 
                 # 3. Gửi lệnh tới Pixhawk 6C / ArduPilot SITL ngay lập tức
                 t_cmd_sent = self.mavlink.send_control_command(cmd, active=(locked_id is not None))
@@ -328,6 +336,8 @@ class DroneTrackerApp:
                         cur_h_px=cur_h,
                         ref_h_px=ref_h,
                         pitch_att_deg=self.mavlink.last_pitch_deg,
+                        ctrl_mode=ctrl_mode,
+                        mpc_ms=mpc_ms,
                     )
                     if need_draw and self.visualizer.hud_mode == "full" and self.show_debug:
                         debug_lines = self.metrics.hud_lines()
@@ -358,6 +368,8 @@ class DroneTrackerApp:
                         in_deadband=in_deadband,
                         flight_mode=self.mavlink.flight_mode,
                         is_armed=self.mavlink.is_armed,
+                        ctrl_mode=ctrl_mode,
+                        mpc_solve_ms=mpc_ms,
                     )
                     self.visualizer.log_to_terminal(stats)
                     if need_draw:
@@ -454,6 +466,12 @@ def parse_args():
     )
     parser.add_argument("--no-ego-comp", action="store_true", help="Tắt bù chuyển động camera cho ByteTrack")
     parser.add_argument("--no-latency-comp", action="store_true", help="Tắt bù độ trễ yaw khi tính lệnh")
+    parser.add_argument(
+        "--controller",
+        choices=["pd", "mpc"],
+        default=None,
+        help="Chọn bộ điều khiển vòng ngoài ('pd' hoặc 'mpc')",
+    )
     parser.add_argument("--debug", action="store_true", help="Bật đo đạc & lưu CSV/báo cáo vào logs/")
     parser.add_argument("--debug-dir", default=None, help="Thư mục lưu CSV/báo cáo debug")
     parser.add_argument("--hfov", type=float, default=None, help="FOV ngang camera (độ)")
@@ -481,6 +499,8 @@ def _build_overrides(args) -> dict[str, Any]:
         ov.setdefault("tracker", {})["lost_timeout"] = args.lost_timeout
     if args.no_latency_comp:
         ov.setdefault("tracker", {})["latency_comp"] = False
+    if args.controller is not None:
+        ov.setdefault("tracker", {})["controller"] = args.controller
     if args.mavlink is not None:
         ov.setdefault("mavlink", {})["conn_str"] = args.mavlink
     if args.baud is not None:

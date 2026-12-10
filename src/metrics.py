@@ -291,7 +291,7 @@ CSV_FIELDS = [
     "frame", "t_capture", "infer_ms", "cap2bbox_ms", "cap2cmd_ms", "locked_id", "n_det",
     "err_x", "yaw_cmd", "vx_cmd", "yaw_att_deg", "yawspeed_att", "id_switch_flag",
     "state", "err_deg_now", "psi_cap_deg", "reacq_flag",
-    "cur_h_px", "ref_h_px", "pitch_att_deg",
+    "cur_h_px", "ref_h_px", "pitch_att_deg", "ctrl_mode", "mpc_ms",
 ]
 STEP_FIELDS = ["t0", "e0_px", "e0_deg", "rise_s", "settle_s", "overshoot_pct",
                "yaw_travel_deg", "yaw_overshoot_deg", "settled"]
@@ -344,7 +344,8 @@ class DebugMetrics:
                  state: str = "", err_deg_now: Optional[float] = None,
                  psi_cap_deg: Optional[float] = None, reacq_flag: bool = False,
                  cur_h_px: Optional[float] = None, ref_h_px: Optional[float] = None,
-                 pitch_att_deg: Optional[float] = None):
+                 pitch_att_deg: Optional[float] = None,
+                 ctrl_mode: str = "PD", mpc_ms: float = 0.0):
         with self._lock:
             self._frames += 1
             if state in self._state_counts:
@@ -380,6 +381,8 @@ class DebugMetrics:
                 "cur_h_px": "" if cur_h_px is None else f"{cur_h_px:.1f}",
                 "ref_h_px": "" if ref_h_px is None else f"{ref_h_px:.1f}",
                 "pitch_att_deg": "" if pitch_att_deg is None else f"{pitch_att_deg:.2f}",
+                "ctrl_mode": ctrl_mode,
+                "mpc_ms": f"{mpc_ms:.2f}",
             })
 
     def fps_window(self) -> float:

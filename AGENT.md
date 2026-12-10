@@ -27,6 +27,7 @@ Tệp này quy định cấu trúc, bất biến kỹ thuật và ràng buộc a
   - Re-anchor `_theta_target` và reset `_omega_person` khi `psi_capture` chuyển giữa `None` và giá trị hợp lệ.
   - Điều khiển Yaw: bù độ trễ bằng `yaw_now - yaw_cap`, `HysteresisDeadband (15 / 26 px)`, `SlewRateLimiter (60°/s²)`.
   - Điều khiển Vx: lọc `Median-3 + EMA`, phanh mượt theo `max_vx_decel` khi vào `COAST/SEARCH_HOLD`, giảm `vx` tiến khi lệch ngang lớn (*Yaw-Priority Scaling*).
+- **`mpc.py`:** Solver QP ADMM thuần NumPy (`BoxQPSolver` tiền phân rã KKT một lần), gồm `YawMPC` (mô hình bậc 2 có trễ + quan sát viên Luenberger + bù trước `omega_p`) và `DistanceMPC` (ràng buộc bất đối xứng + Yaw-Priority). Khi `controller: mpc` mà thiếu/cũ telemetry (`ATTITUDE`/`yawspeed_now`) hoặc QP không hội tụ, `TargetTracker` tự động fallback mượt sang `PD-FB`.
 - **`mavlink_client.py`:** Hỗ trợ `guided_vel`, `guided_nogps`, `rc_override`. Luồng nền đọc `ATTITUDE` (50 Hz, có watchdog tự gửi lại `MAV_CMD_SET_MESSAGE_INTERVAL` nếu tần số nhận giảm), `TIMESYNC` (cập nhật `ClockSync`, tự xả mẫu cũ khi offset trôi `> 50 ms`) và `HEARTBEAT` (`is_armed`, `flight_mode`, `is_guided`).
 - **`main_tracker.py` & `web_server.py`:**
   - Giữ `self._latest_frame` sạch (không vẽ HUD đè in-place lên frame gốc dùng tính histogram `RE-ACQ`); chỉ `frame.copy()` sang `display_frame` khi `need_draw=True`.
@@ -39,7 +40,7 @@ Tệp này quy định cấu trúc, bất biến kỹ thuật và ràng buộc a
 1. **Chống sụt áp Raspberry Pi 5 (Anti-Brownout):** Giữ nguyên `cv2.setNumThreads(1)` trong `src/detector.py`, `ncnn_threads: 2`, `hud_mode: minimal`, `terminal_log_interval: 0.0` trong `common.yaml` / `raspberry_pi.yaml`, và lazy JPEG encoding trong `web_server.py`. Mọi tăng tải cho máy mạnh chỉ đặt trong `config/simulation.yaml`.
 2. **Lazy Import bắt buộc:** Không đưa `picamera2`, `gz.transport13`, hoặc `TrackingWebServer` (Flask) lên top-level import — Laptop và RPi 5 dùng chung repo mà không cài thư viện phần cứng của nhau.
 3. **An toàn bay thực tế:**
-   - Giữ `min_vx: 0`, `max_vx: 0` trong `common.yaml` và `raspberry_pi.yaml` khi chưa kiểm thử bay thật trục tiến/lùi.
+   - Giữ `controller: pd` và `min_vx: 0`, `max_vx: 0` trong `common.yaml` và `raspberry_pi.yaml` cho tới khi đã nhận dạng mô hình (`tools/identify_yaw_model.py`) và nghiệm thu bay thật (`simulation.yaml` dùng `controller: mpc`).
    - Reset `yaw_slew` khi vừa chuyển vào `GUIDED`; chặn gửi `guided_nogps` nếu `nogps_thrust <= 0`; nhả `rc_override` (`65535`) khi `IDLE`.
    - Khi thoát (`q` hoặc `Ctrl+C`), luôn gọi `mavlink.close()` để gửi lệnh dừng Hover và xả đầy đủ `frames.csv`, `steps.csv`, `report.txt`.
 4. **Tương thích ngược YAML:** Giữ nguyên tên các khóa cốt lõi (`yaw_kp`, `yaw_kd`, `yaw_deadband_px`, `max_yaw_rate`, `min_vx`, `max_vx`). Tham số mới phải có giá trị mặc định an toàn.
@@ -55,6 +56,7 @@ Chạy toàn bộ 5 bộ kiểm thử hồi quy (không cần Gazebo hay phần 
 python3 tests/test_ego_motion.py
 python3 tests/test_bytetrack_ego.py
 python3 tests/test_tracker_states.py
+python3 tests/test_yaw_mpc.py
 python3 tests/sim_yaw_loop.py
 python3 tests/test_sim_fixes.py
 ```

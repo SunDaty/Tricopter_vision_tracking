@@ -15,8 +15,9 @@ detector:
   ncnn_threads: 4              # Laptop dùng 4 luồng cho FPS cao (RPi 5 giữ 2 luồng)
 
 tracker:
-  min_vx: 0 #0.15
-  max_vx: 0 #1.0
+  controller: mpc              # Dùng Linear MPC cho vòng ngoài trong mô phỏng Gazebo
+  min_vx: 0.15  #0
+  max_vx: 1.0   #0
 
 mavlink:
   conn_str: udpin:0.0.0.0:14550
