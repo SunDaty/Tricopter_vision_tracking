@@ -122,6 +122,14 @@ class IdQualityMonitor:
         self._known_at_loss: set[int] = set()
         self._switch_flagged = False
 
+    def reset_gap(self):
+        """Xả trạng thái theo dõi tạm thời khi tạm dừng ghi (rời GUIDED), giữ tổng đếm tích lũy."""
+        self._cur_lock = None
+        self._last_bbox = None
+        self._missing = 0
+        self._known_at_loss = set()
+        self._switch_flagged = False
+
     def update(self, detections, locked_id: Optional[int], reacq_flag: bool = False) -> bool:
         """Trả True nếu khung này bị đánh dấu nghi đổi ID."""
         flag = False
@@ -170,6 +178,11 @@ class YawStepAnalyzer:
         self.focal_px = (frame_width / 2.0) / math.tan(math.radians(hfov_deg) / 2.0)
         self.steps: list[dict] = []
         self._active: Optional[dict] = None
+        self._prev_small = True
+
+    def reset_active(self):
+        """Hủy bước nhảy đang dở dang khi tạm dừng ghi (rời GUIDED)."""
+        self._active = None
         self._prev_small = True
 
     def update(self, t: float, err_x: Optional[float], yaw_deg: Optional[float]):
@@ -241,6 +254,14 @@ class CmdResponseTracker:
         self.e2e = RollingStats()
         self.misses = 0
 
+    def reset_pending(self):
+        """Xả pha đo E2E đang dở dang khi tạm dừng ghi để không tính misses oan."""
+        self._armed_from_quiet = False
+        self._rise_t_cmd = None
+        self._rise_t_cap = None
+        self._rise_sign = 0.0
+        self._pending = None
+
     def on_command(self, t_cmd: float, t_capture: float, yaw_cmd: float):
         if self._pending is not None and t_cmd - self._pending["t_cmd"] > self.timeout:
             self.misses += 1
@@ -291,7 +312,7 @@ CSV_FIELDS = [
     "frame", "t_capture", "infer_ms", "cap2bbox_ms", "cap2cmd_ms", "locked_id", "n_det",
     "err_x", "yaw_cmd", "vx_cmd", "yaw_att_deg", "yawspeed_att", "id_switch_flag",
     "state", "err_deg_now", "psi_cap_deg", "reacq_flag",
-    "cur_h_px", "ref_h_px", "pitch_att_deg", "ctrl_mode", "mpc_ms",
+    "cur_h_px", "ref_h_px", "pitch_att_deg", "ctrl_mode", "mpc_ms", "flight_mode",
 ]
 STEP_FIELDS = ["t0", "e0_px", "e0_deg", "rise_s", "settle_s", "overshoot_pct",
                "yaw_travel_deg", "yaw_overshoot_deg", "settled"]
@@ -300,11 +321,12 @@ STEP_FIELDS = ["t0", "e0_px", "e0_deg", "rise_s", "settle_s", "overshoot_pct",
 class DebugMetrics:
     def __init__(self, out_dir: str, deadband_px: float, hfov_deg: float = 66.0,
                  frame_width: int = 640, settle_px: Optional[float] = None,
-                 clock_sync: Optional[ClockSync] = None):
+                 clock_sync: Optional[ClockSync] = None, guided_only: bool = False):
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self.clock_sync = clock_sync if clock_sync is not None else ClockSync()
+        self.guided_only = bool(guided_only)
         self.infer_ms = RollingStats()
         self.cap2bbox = RollingStats()
         self.cap2cmd = RollingStats()
@@ -316,6 +338,9 @@ class DebugMetrics:
         self._done_times: deque[float] = deque(maxlen=120)
         self._frames = 0
         self._t_start = time.monotonic()
+        self._recording: bool = not self.guided_only
+        self._active_dur_s: float = 0.0
+        self._rec_segment_start: Optional[float] = self._t_start if self._recording else None
         self._last_yaw: Optional[float] = None
         self._last_yawspeed: Optional[float] = None
         self._att_rx_count: int = 0
@@ -325,6 +350,39 @@ class DebugMetrics:
         self._csv_f = open(self.out_dir / "frames.csv", "w", newline="")
         self._csv = csv.DictWriter(self._csv_f, fieldnames=CSV_FIELDS)
         self._csv.writeheader()
+
+    @property
+    def is_recording(self) -> bool:
+        with self._lock:
+            return self._recording
+
+    def set_recording(self, active: bool, now: Optional[float] = None) -> bool:
+        """Bật/tắt ghi dữ liệu (chế độ guided_only). Trả True nếu trạng thái ghi vừa thay đổi."""
+        cur = time.monotonic() if now is None else float(now)
+        want = True if not self.guided_only else bool(active)
+        with self._lock:
+            if want == self._recording:
+                return False
+            if want:
+                self._recording = True
+                self._rec_segment_start = cur
+            else:
+                if self._rec_segment_start is not None:
+                    self._active_dur_s += max(0.0, cur - self._rec_segment_start)
+                    self._rec_segment_start = None
+                self._recording = False
+                self.yaw.reset_active()
+                self.resp.reset_pending()
+                self.id_mon.reset_gap()
+                self._done_times.clear()
+            return True
+
+    def _active_duration_locked(self, now: Optional[float] = None) -> float:
+        dur = self._active_dur_s
+        if self._recording and self._rec_segment_start is not None:
+            cur = time.monotonic() if now is None else float(now)
+            dur += max(0.0, cur - self._rec_segment_start)
+        return dur
 
     # --- Gọi từ luồng MAVLink: fc_time_ms = ATTITUDE.time_boot_ms (hoặc None) ---
     def on_attitude(self, t_arrival: float, yaw_deg: float, yawspeed_deg_s: float,
@@ -336,6 +394,8 @@ class DebugMetrics:
                 t_pi = conv
         with self._lock:
             self._last_yaw, self._last_yawspeed = yaw_deg, yawspeed_deg_s
+            if not self._recording:
+                return
             self._att_rx_count += 1
             self.resp.on_attitude(t_pi, yawspeed_deg_s)
 
@@ -345,8 +405,10 @@ class DebugMetrics:
                  psi_cap_deg: Optional[float] = None, reacq_flag: bool = False,
                  cur_h_px: Optional[float] = None, ref_h_px: Optional[float] = None,
                  pitch_att_deg: Optional[float] = None,
-                 ctrl_mode: str = "PD", mpc_ms: float = 0.0):
+                 ctrl_mode: str = "PD", mpc_ms: float = 0.0, flight_mode: str = ""):
         with self._lock:
+            if not self._recording:
+                return
             self._frames += 1
             if state in self._state_counts:
                 self._state_counts[state] += 1
@@ -357,7 +419,7 @@ class DebugMetrics:
             infer = (t_infer_end - t_infer_start) * 1000.0
             c2b = (t_infer_end - t_capture) * 1000.0
             c2c = (t_cmd_sent - t_capture) * 1000.0
-            if self._frames > 1:  # bỏ khung đầu (warm-up YOLO) khỏi thống kê độ trễ
+            if frame_idx > 0 or self._frames > 1:  # bỏ khung đầu (warm-up YOLO) khỏi thống kê độ trễ
                 self.infer_ms.add(infer)
                 self.cap2bbox.add(c2b)
                 self.cap2cmd.add(c2c)
@@ -383,6 +445,7 @@ class DebugMetrics:
                 "pitch_att_deg": "" if pitch_att_deg is None else f"{pitch_att_deg:.2f}",
                 "ctrl_mode": ctrl_mode,
                 "mpc_ms": f"{mpc_ms:.2f}",
+                "flight_mode": flight_mode,
             })
 
     def fps_window(self) -> float:
@@ -429,13 +492,17 @@ class DebugMetrics:
                 return (f"{name:<28} n={s['n']:<6} mean={s['mean']:7.1f}  p50={s['p50']:7.1f}  "
                         f"p95={s['p95']:7.1f}  max={s['max']:7.1f}")
             inf = self.infer_ms.total()
-            dur = max(1e-6, time.monotonic() - self._t_start)
-            att_hz = self._att_rx_count / dur
+            raw_dur = self._active_duration_locked()
+            dur = max(1e-6, raw_dur)
+            fps_avg = (self._frames / dur) if raw_dur > 0.0 else 0.0
+            att_hz = (self._att_rx_count / dur) if raw_dur > 0.0 else 0.0
+            dur_label = "Thời lượng (GUIDED)" if self.guided_only else "Thời lượng"
+            mode_note = " | Chế độ ghi: CHỈ KHI GUIDED" if self.guided_only else ""
             steps = self.yaw.steps
             L = ["=== BÁO CÁO DEBUG HỆ THỐNG ===",
-                 f"Thời lượng: {dur:.1f}s | Số khung: {self._frames} | "
-                 f"Pipeline FPS TB: {self._frames / dur:.1f} | "
-                 f"Infer FPS (1/mean): {1000.0 / inf['mean'] if inf['n'] else 0:.1f}",
+                 f"{dur_label}: {raw_dur:.1f}s | Số khung: {self._frames} | "
+                 f"Pipeline FPS TB: {fps_avg:.1f} | "
+                 f"Infer FPS (1/mean): {1000.0 / inf['mean'] if inf['n'] else 0:.1f}{mode_note}",
                  row("Infer (ms)", inf),
                  row("Capture->bbox (ms)", self.cap2bbox.total()),
                  row("Capture->cmd sent (ms)", self.cap2cmd.total()),
@@ -450,6 +517,8 @@ class DebugMetrics:
                                          if self.clock_sync.ready else "KHÔNG (dùng thời điểm nhận gói)")
                  + f" | Tần số nhận ATTITUDE TB: {att_hz:.1f} Hz ({self._att_rx_count} gói)",
                  f"Số bước yaw đo được: {len(steps)}"]
+            if self.guided_only and self._frames == 0:
+                L.append("Chú ý: Phiên chạy chưa vào chế độ GUIDED nên chưa ghi nhận mẫu đo nào.")
             if steps:
                 def m(k):
                     v = [s[k] for s in steps if not math.isnan(s[k])]

@@ -115,6 +115,9 @@ class PiCameraV3(BaseCamera):
         ae_exposure_mode: str = "short",
         af_mode: str = "manual",
         lens_position: float = 0.3,
+        sensor_size: Optional[tuple[int, int]] = (2304, 1296),
+        queue: bool = False,
+        capture_timeout: Optional[float] = 0.5,
     ):
         self.width = width
         self.height = height
@@ -124,7 +127,17 @@ class PiCameraV3(BaseCamera):
         self.ae_exposure_mode = str(ae_exposure_mode).lower()
         self.af_mode = str(af_mode).lower()
         self.lens_position = float(lens_position)
+        self.sensor_size = (
+            (int(sensor_size[0]), int(sensor_size[1])) if sensor_size is not None else None
+        )
+        self.queue = bool(queue)
+        self.capture_timeout = (
+            max(0.05, float(capture_timeout)) if capture_timeout is not None else None
+        )
         self._picam2 = None
+        self._hw_rotated = False
+        self._pending_job = None
+        self._last_timeout_warn = 0.0
 
     def start(self):
         try:
@@ -136,11 +149,28 @@ class PiCameraV3(BaseCamera):
             ) from exc
 
         self._picam2 = Picamera2()
-        config = self._picam2.create_video_configuration(
-            main={"size": (self.width, self.height), "format": "RGB888"},
-            controls={"FrameRate": self.fps},
-            buffer_count=self.buffer_count,
-        )
+        cfg_kwargs = {
+            "main": {"size": (self.width, self.height), "format": "RGB888"},
+            "controls": {"FrameRate": self.fps},
+            "buffer_count": self.buffer_count,
+            "queue": self.queue,
+        }
+        if self.sensor_size is not None:
+            cfg_kwargs["sensor"] = {"output_size": self.sensor_size}
+
+        self._hw_rotated = False
+        if self.rotate_180:
+            try:
+                from libcamera import Transform
+
+                cfg_kwargs["transform"] = Transform(hflip=1, vflip=1)
+                self._hw_rotated = True
+            except Exception as exc:
+                print(
+                    f"[!] [PiCameraV3] Không dùng được hardware Transform, chuyển về xoay CPU: {exc}"
+                )
+
+        config = self._picam2.create_video_configuration(**cfg_kwargs)
         self._picam2.configure(config)
         self._picam2.start()
 
@@ -166,16 +196,35 @@ class PiCameraV3(BaseCamera):
             if af_val == 0
             else self.af_mode
         )
+        resolved_sensor = self._picam2.camera_configuration().get("sensor", {}).get("output_size")
+        rot_desc = "hw-180" if self._hw_rotated else ("cpu-180" if self.rotate_180 else "off")
         print(
             f"[*] [PiCameraV3] Đã khởi động Camera Module v3 "
-            f"({self.width}x{self.height} @ {self.fps}fps, rotate_180={self.rotate_180}, "
-            f"AF={af_desc}, AE={self.ae_exposure_mode})"
+            f"({self.width}x{self.height} @ {self.fps}fps, sensor={resolved_sensor}, "
+            f"queue={self.queue}, rot={rot_desc}, AF={af_desc}, AE={self.ae_exposure_mode})"
         )
 
     def read_frame(self) -> Optional[np.ndarray]:
         if self._picam2 is None:
             return None
-        request = self._picam2.capture_request()
+        if self.capture_timeout is not None:
+            if self._pending_job is None:
+                self._pending_job = self._picam2.capture_request(wait=False)
+            try:
+                request = self._picam2.wait(self._pending_job, timeout=self.capture_timeout)
+                self._pending_job = None
+            except TimeoutError:
+                now_warn = time.monotonic()
+                if now_warn - self._last_timeout_warn >= 2.0:
+                    print(
+                        f"[!] [PiCameraV3] Quá thời gian chờ khung hình ({self.capture_timeout:.2f}s) "
+                        "— kiểm tra cáp CSI!"
+                    )
+                    self._last_timeout_warn = now_warn
+                return None
+        else:
+            request = self._picam2.capture_request()
+
         try:
             frame = request.make_array("main")
             ts_ns = request.get_metadata().get("SensorTimestamp")
@@ -196,11 +245,12 @@ class PiCameraV3(BaseCamera):
             return None
         if (frame.shape[1], frame.shape[0]) != (self.width, self.height):
             frame = cv2.resize(frame, (self.width, self.height))
-        if self.rotate_180:
+        if self.rotate_180 and not self._hw_rotated:
             frame = cv2.rotate(frame, cv2.ROTATE_180)
-        return np.ascontiguousarray(frame)
+        return frame if frame.flags["C_CONTIGUOUS"] else np.ascontiguousarray(frame)
 
     def stop(self):
+        self._pending_job = None
         if self._picam2 is not None:
             self._picam2.stop()
             self._picam2.close()
@@ -237,6 +287,9 @@ def create_camera(
     ae_exposure_mode: str = "short",
     af_mode: str = "manual",
     lens_position: float = 0.3,
+    sensor_size: Optional[tuple[int, int]] = (2304, 1296),
+    queue: bool = False,
+    capture_timeout: Optional[float] = 0.5,
 ) -> BaseCamera:
     """Khởi tạo nguồn camera theo chế độ ('sim', 'real', hoặc 'mock')."""
     mode = mode.lower()
@@ -252,6 +305,9 @@ def create_camera(
             ae_exposure_mode=ae_exposure_mode,
             af_mode=af_mode,
             lens_position=lens_position,
+            sensor_size=sensor_size,
+            queue=queue,
+            capture_timeout=capture_timeout,
         )
     elif mode == "mock":
         return MockCamera(width=width, height=height)

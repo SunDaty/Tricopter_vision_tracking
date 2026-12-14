@@ -5,20 +5,41 @@
 # ==============================================================================
 mode: real
 
+frame:
+  width: 640
+  height: 360                  # Tỷ lệ 16:9 dùng trọn 100% cảm biến IMX708 (HFOV = 66.0°, giảm 25% pixel Web/ISP)
+  hfov: 66.0
+
 camera:
   fps: 20
   buffer_count: 2
-  rotate_180: true
+  queue: false                 # Luôn lấy khung mới nhất (~21.5 ms thay vì ~36 ms)
+  sensor_size: [2304, 1296]    # Mode 2x2 binned toàn cảm biến (4608x2592), tránh crop 1.5x của 1536x864
+  capture_timeout: 0.5         # Chống treo vòng lặp chính nếu cáp CSI gặp sự cố
+  rotate_180: true             # Xoay phần cứng bằng libcamera.Transform(hflip=1, vflip=1)
   ae_exposure_mode: short      # Màn trập nhanh giảm motion blur
   af_mode: manual              # Khóa nét cố định tránh AF hunting
   lens_position: 0.3           # ~3.3 m, DOF sâu
 
 detector:
+  imgsz: 416                   # Tăng tốc NCNN trên RPi 5 (~33 ms vs ~88 ms ở 640), giữ nguyên 2 luồng
   ncnn_threads: 2              # Giới hạn 2 luồng chống sụt áp CPU trên RPi 5
 
 tracker:
-  min_vx: 0.0                  # Khóa trục tiến/lùi trên drone thật (chỉ quay Yaw an toàn)
-  max_vx: 0.0
+  controller: pd               # Giữ mặc định PD an toàn trên RPi 5 (chạy --controller mpc khi test MPC)
+  yaw_kp: 0.13                 # Tăng từ 0.08 -> 0.13 deg/s/px giảm độ trễ bám mục tiêu di chuyển
+  yaw_ff: 0.50                 # Bù trước 50% vận tốc góc thế giới của người (giảm sai số bám khi đi ngang)
+  yaw_deadband_px: 10.0        # Thu hẹp từ 15/26 -> 10/18 px phản ứng sớm hơn
+  yaw_deadband_exit_px: 18.0
+  max_yaw_rate: 35.0           # Đủ tốc độ quay bám người đi ngang 15-25 deg/s
+  max_yaw_accel: 100.0         # Tăng độ nhạy khởi quay mượt qua Slew-Rate Limiter
+  bearing_ema_alpha: 0.65      # Giảm trễ lọc phương vị ở 18-20 FPS
+  dist_kp: 2.0                 # Bám khoảng cách nhạy và tuyến tính mượt
+  dist_deadband_ratio: 0.07    # Lọc nhiễu chiều cao bbox ±7% do pitch/bước chân
+  min_vx: 0.15                 # Sửa lỗi min_vx > max_vx gây giật bang-bang ±1.0 m/s
+  max_vx: 1.2                  # Tốc độ tiến/lùi tối đa (đặt 0.0 nếu muốn khóa trục tiến/lùi)
+  max_vx_accel: 1.5            # Tăng tốc êm hạn chế chúi mũi pitch quá sâu
+  max_vx_decel: 2.2
 
 mavlink:
   conn_str: /dev/ttyAMA0
@@ -32,8 +53,11 @@ web:
   jpeg_quality: 60
 
 loop:
-  target_fps: 15.0
+  target_fps: 20.0
   headless: true
-  auto_lock: true
+  auto_lock: false             # Chờ người dùng chạm chọn mục tiêu trên Web sau khi bật GUIDED
   hud_mode: minimal            # Siêu nhẹ, không vẽ deadband/overlay blend -> không tốn CPU RPi 5
   terminal_log_interval: 0.0
+
+metrics:
+  guided_only: true            # Chỉ ghi dữ liệu đo đạc (--debug) khi drone đang ở chế độ GUIDED

@@ -118,7 +118,7 @@ def test_sim4_step_settle_band_and_csv_cols():
                     state="TRACK", cur_h_px=220.0, ref_h_px=200.0, pitch_att_deg=-3.5)
         dm.close()
         header = (Path(td) / "frames.csv").read_text(encoding="utf-8").splitlines()[0]
-        for col in ("cur_h_px", "ref_h_px", "pitch_att_deg"):
+        for col in ("cur_h_px", "ref_h_px", "pitch_att_deg", "ctrl_mode", "mpc_ms", "flight_mode"):
             assert col in header, f"Missing CSV column {col}"
     print("[PASS] SIM-4: YawStepAnalyzer đồng bộ exit_px=26 & frames.csv có đủ cột Pitch/BoxH")
 
@@ -195,8 +195,11 @@ def test_safety1_and_profile_separation():
     sim_cfg = load_config("simulation")
     real_cfg = load_config("raspberry_pi")
     assert sim_cfg["loop"]["hud_mode"] == "full" and sim_cfg["detector"]["ncnn_threads"] == 4
+    assert sim_cfg["tracker"]["controller"] == "mpc"
     assert real_cfg["loop"]["hud_mode"] == "minimal" and real_cfg["detector"]["ncnn_threads"] == 2
-    assert real_cfg["tracker"]["min_vx"] == 0 and real_cfg["tracker"]["max_vx"] == 0
+    assert real_cfg["tracker"]["controller"] == "pd"
+    assert real_cfg["detector"]["imgsz"] == 416
+    assert 0.0 <= real_cfg["tracker"]["min_vx"] <= real_cfg["tracker"]["max_vx"]
 
     # Kiểm tra HUD full vẽ đủ 2 biên deadband, còn minimal KHÔNG vẽ 2 vạch deadband
     vis_full = TrackingVisualizer(yaw_deadband_px=15, yaw_deadband_exit_px=26, hud_mode="full")
@@ -289,6 +292,161 @@ def test_sim5_hfov_and_sim6_attitude_watchdog():
     print("[PASS] SIM-5/SIM-6: Gazebo HFOV=80°, watchdog ATTITUDE 50Hz, StepAnalyzer chống cắt COAST & Miss-Rate report")
 
 
+def test_guided_only_metrics_and_rpi_defaults():
+    """RPi 5 defaults (auto_lock=False, guided_only=True), đo sạch 100% GUIDED & HUD minimal tag."""
+    import csv as _csv
+
+    real_cfg = load_config("raspberry_pi")
+    sim_cfg = load_config("simulation")
+    mock_cfg = load_config("mock")
+    assert real_cfg["loop"]["auto_lock"] is False, "RPi 5 phải tắt auto_lock mặc định"
+    assert real_cfg["metrics"]["guided_only"] is True, "RPi 5 phải bật metrics.guided_only mặc định"
+    assert sim_cfg["metrics"]["guided_only"] is False and mock_cfg["metrics"]["guided_only"] is False
+    assert real_cfg["detector"]["ncnn_threads"] == 2 and real_cfg["loop"]["hud_mode"] == "minimal"
+    assert 0.0 <= real_cfg["tracker"]["min_vx"] <= real_cfg["tracker"]["max_vx"]
+    assert real_cfg["frame"]["width"] == 640 and real_cfg["frame"]["height"] == 360
+    assert abs(float(real_cfg["frame"]["hfov"]) - 66.0) < 1e-6
+    assert list(real_cfg["camera"]["sensor_size"]) == [2304, 1296]
+    assert real_cfg["camera"]["queue"] is False and float(real_cfg["camera"]["capture_timeout"]) > 0.0
+    assert sim_cfg["frame"]["width"] == 640 and sim_cfg["frame"]["height"] == 480
+
+    # Kiểm tra PiCameraV3 timeout không tạo job chồng chất và vẫn nhả request sau khi nhận lại
+    from camera import PiCameraV3
+    cam = PiCameraV3(width=640, height=360, sensor_size=(2304, 1296), queue=False, capture_timeout=0.1)
+    calls = {"capture_req": 0, "released": 0}
+
+    class _FakeReq:
+        def make_array(self, name):
+            return np.zeros((360, 640, 3), dtype=np.uint8)
+        def get_metadata(self):
+            return {}
+        def release(self):
+            calls["released"] += 1
+
+    class _FakePicam:
+        def __init__(self):
+            self.fail_once = True
+        def capture_request(self, wait=None):
+            calls["capture_req"] += 1
+            return "JOB_1"
+        def wait(self, job, timeout=None):
+            if self.fail_once:
+                self.fail_once = False
+                raise TimeoutError("simulated CSI stall")
+            return _FakeReq()
+
+    cam._picam2 = _FakePicam()
+    cam._hw_rotated = True
+    assert cam.read_frame() is None and cam._pending_job == "JOB_1" and calls["capture_req"] == 1
+    fr = cam.read_frame()
+    assert fr is not None and fr.shape == (360, 640, 3) and cam._pending_job is None
+    assert calls["capture_req"] == 1 and calls["released"] == 1
+
+    with tempfile.TemporaryDirectory() as td:
+        dm = DebugMetrics(td, deadband_px=15.0, settle_px=26.0, guided_only=True)
+        assert dm.is_recording is False
+        p = DetectedPerson(1, (450, 120, 530, 340), 0.9)
+
+        # 1) Giai đoạn LOITER: không ghi CSV, không tăng _att_rx_count, không tạo step/miss giả
+        dm.on_attitude(99.9, 12.5, 0.0)
+        dm.on_frame(10, 99.85, 99.88, 99.95, 99.96, [p], 1, 170.0, 12.0, 0.0, state="TRACK", flight_mode="LOITER")
+        assert dm._frames == 0 and dm._att_rx_count == 0 and dm.resp.misses == 0
+
+        # 2) Bật GUIDED (t=100..105): ghi đầy đủ kể cả khung đầu tiên (vì frame_idx > 0), có sẵn yaw_att từ LOITER
+        assert dm.set_recording(True, now=100.0) is True and dm.is_recording is True
+        dm.on_frame(11, 100.0, 100.02, 100.09, 100.10, [p], 1, 10.0, 0.0, 0.0, state="TRACK", flight_mode="GUIDED")
+        dm.on_frame(12, 100.1, 100.12, 100.19, 100.20, [p], 1, 150.0, 10.0, 0.0, state="TRACK", flight_mode="GUIDED")
+        dm.on_attitude(100.35, 18.0, 6.0)
+        assert dm.infer_ms.total()["n"] == 2, "Không được bỏ mất khung GUIDED đầu tiên sau khi đã warm-up"
+        assert dm.resp.e2e.total()["n"] == 1 and dm._att_rx_count == 1
+
+        # 3) Rời GUIDED về LOITER giữa chừng (t=105..135 = 30s nghỉ): hủy bước dở, không tăng misses/lock_loss
+        assert dm.set_recording(False, now=105.0) is True and dm.is_recording is False
+        dm.on_frame(50, 110.0, 110.02, 110.09, 110.10, [], 1, None, 0.0, 0.0, state="COAST", flight_mode="LOITER")
+        dm.on_attitude(115.0, 20.0, 0.0)
+
+        # 4) Vào lại GUIDED (t=135..138 = 3s): tổng thời lượng GUIDED phải đúng 8.0s (5 + 3)
+        assert dm.set_recording(True, now=135.0) is True
+        dm.on_frame(100, 135.1, 135.12, 135.19, 135.20, [p], 1, 15.0, 0.0, 0.0, state="TRACK", flight_mode="GUIDED")
+        assert dm.set_recording(False, now=138.0) is True
+        txt = dm.close()
+
+        assert "CHỈ KHI GUIDED" in txt and "Thời lượng (GUIDED): 8.0s" in txt, txt
+        assert dm.id_mon.lock_loss == 0 and dm.resp.misses == 0
+        with open(Path(td) / "frames.csv", "r", encoding="utf-8") as f:
+            rows = list(_csv.DictReader(f))
+        assert len(rows) == 3, f"Expected 3 GUIDED rows only, got {len(rows)}"
+        assert all(r["flight_mode"] == "GUIDED" for r in rows), rows
+        assert rows[0]["yaw_att_deg"] == "12.50", "Khung GUIDED đầu tiên phải có sẵn yaw_att_deg"
+
+    # Trường hợp chưa từng vào GUIDED (0 khung) đóng file an toàn không lỗi chia 0
+    with tempfile.TemporaryDirectory() as td0:
+        dm0 = DebugMetrics(td0, deadband_px=15.0, guided_only=True)
+        txt0 = dm0.close()
+        assert "Số khung: 0" in txt0 and "chưa vào chế độ GUIDED" in txt0, txt0
+
+    # HUD minimal với flight_mode + is_recording vẫn KHÔNG vẽ vạch deadband (0-overhead)
+    vis_min = TrackingVisualizer(yaw_deadband_px=15, yaw_deadband_exit_px=26, hud_mode="minimal")
+    img_min = np.zeros((480, 640, 3), dtype=np.uint8)
+    st = TelemetryStats(state="IDLE", locked_id=None, flight_mode="GUIDED", is_armed=True, is_recording=True)
+    vis_min.draw_hud(img_min, [], st)
+    assert img_min[240, 335].sum() == 0, "Minimal HUD must not draw deadband lines"
+    assert img_min[:30, :220].sum() > 0, "Minimal HUD should draw [GUIDED REC] status text"
+    print("[PASS] RPi 5 defaults (auto_lock=False, guided_only=True), dữ liệu sạch 100% GUIDED & HUD minimal tag")
+
+
+def test_yaw_feedforward_and_vx_bounds():
+    """Kiểm tra clamp min_vx <= max_vx, phản hồi vx mượt (không bang-bang) và yaw_ff."""
+    trk_clamped = TargetTracker(min_vx=1.5, max_vx=1.0)
+    assert trk_clamped.min_vx == 1.0 and trk_clamped.max_vx == 1.0
+
+    # 1) Sai số khoảng cách ~15% (174 vs 200 px) phải cho vx trung gian mượt, không giật bang-bang 1.2
+    trk_vx = TargetTracker(
+        min_vx=0.15, max_vx=1.2, dist_kp=2.0, dist_deadband_ratio=0.07,
+        height_ema_alpha=1.0, max_vx_accel=10.0,
+    )
+    p_init = DetectedPerson(1, (280, 140, 360, 340), 0.9)  # h=200px
+    trk_vx.select_by_point(320, 240, [p_init], now=0.0, psi_capture=0.0)
+    p_far = DetectedPerson(1, (280, 153, 360, 327), 0.9)   # h=174px -> dist_error ~ 0.149
+    trk_vx.update([p_far], now=0.1, psi_capture=0.0, psi_now=0.0)
+    cmd_vx, _ = trk_vx.update([p_far], now=0.2, psi_capture=0.0, psi_now=0.0)
+    assert 0.2 < cmd_vx.vx < 0.6, f"Expected smooth intermediate vx, got {cmd_vx.vx}"
+
+    # 2) yaw_ff=0.5 tăng lệnh quay khi mục tiêu đi ngang đều (có telemetry), =0 trong deadband, và tắt khi psi_capture=None
+    def _run_moving(yaw_ff_val: float, with_telem: bool) -> float:
+        trk = TargetTracker(
+            yaw_kp=0.13, yaw_ff=yaw_ff_val, yaw_deadband_px=10.0, yaw_deadband_exit_px=18.0,
+            max_yaw_rate=35.0, max_yaw_accel=200.0, bearing_ema_alpha=0.65, min_vx=0.0, max_vx=0.0,
+        )
+        cx0 = 320.0
+        p0 = DetectedPerson(1, (int(cx0 - 30), 100, int(cx0 + 30), 260), 0.9)
+        trk.select_by_point(int(cx0), 180, [p0], now=0.0, psi_capture=(0.0 if with_telem else None))
+        last_cmd = 0.0
+        for step in range(1, 8):
+            t = step * 0.05
+            cx = 320.0 + 18.0 + step * 8.0
+            p = DetectedPerson(1, (int(cx - 30), 100, int(cx + 30), 260), 0.9)
+            psi_arg = 0.0 if with_telem else None
+            cmd, _ = trk.update([p], now=t, psi_capture=psi_arg, psi_now=psi_arg)
+            last_cmd = cmd.yaw_rate
+        return last_cmd
+
+    cmd_no_ff = _run_moving(0.0, True)
+    cmd_with_ff = _run_moving(0.5, True)
+    cmd_no_telem_ff = _run_moving(0.5, False)
+    assert cmd_with_ff > cmd_no_ff + 2.0, f"Expected yaw_ff to boost command: {cmd_with_ff} vs {cmd_no_ff}"
+    assert abs(cmd_no_telem_ff - _run_moving(0.0, False)) < 1e-6, "Feedforward must disable when psi_capture is None"
+
+    # Inside deadband -> output 0 even with yaw_ff > 0
+    trk_db = TargetTracker(yaw_kp=0.13, yaw_ff=0.5, yaw_deadband_px=10.0, yaw_deadband_exit_px=18.0, min_vx=0.0, max_vx=0.0)
+    p_db0 = DetectedPerson(1, (290, 100, 350, 260), 0.9)
+    trk_db.select_by_point(320, 180, [p_db0], now=0.0, psi_capture=0.0)
+    p_db1 = DetectedPerson(1, (295, 100, 355, 260), 0.9)  # +5px < 10px deadband
+    cmd_db, _ = trk_db.update([p_db1], now=0.05, psi_capture=0.0, psi_now=0.0)
+    assert cmd_db.yaw_rate == 0.0, f"Expected 0.0 inside deadband, got {cmd_db.yaw_rate}"
+    print("[PASS] yaw_ff feedforward, deadband zero-output, và clamp min_vx <= max_vx")
+
+
 if __name__ == "__main__":
     test_sim1_e2e_with_slew_rate_30fps()
     test_sim2_yaw_history_ooo_and_bytetrack_psi_dropout()
@@ -299,4 +457,6 @@ if __name__ == "__main__":
     test_bug4_smooth_vx_brake_and_yaw_priority()
     test_safety1_and_profile_separation()
     test_sim5_hfov_and_sim6_attitude_watchdog()
-    print("=== ALL 9 SIM & SAFETY REGRESSION TESTS PASSED ===")
+    test_guided_only_metrics_and_rpi_defaults()
+    test_yaw_feedforward_and_vx_bounds()
+    print("=== ALL 11 SIM, RPi5 & SAFETY REGRESSION TESTS PASSED ===")

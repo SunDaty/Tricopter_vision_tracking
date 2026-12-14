@@ -24,6 +24,7 @@ tracker:
   controller: pd               # pd | mpc (mặc định pd an toàn cho phần cứng thật)
   yaw_kp: 0.08                 # giữ nguyên khóa cũ (deg/s trên mỗi pixel tương đương)
   yaw_kd: 0.0                  # giữ nguyên khóa cũ (đặt 0 tránh khuếch đại nhiễu bbox)
+  yaw_ff: 0.0                  # bù trước vận tốc góc người (mặc định 0 cho tương thích)
   yaw_deadband_px: 15.0        # giữ nguyên khóa cũ (ngưỡng vào vùng chết)
   yaw_deadband_exit_px: 26.0   # ngưỡng thoát vùng chết (Hysteresis Deadband)
   max_yaw_rate: 40.0           # giữ nguyên khóa cũ (deg/s)
@@ -100,3 +101,6 @@ loop:
   auto_lock: false
   hud_mode: minimal            # minimal | full | off
   terminal_log_interval: 0.0   # 0 = tắt log định kỳ khi đang bay
+
+metrics:
+  guided_only: false           # true = chỉ ghi CSV/thống kê khi drone đang ở chế độ GUIDED

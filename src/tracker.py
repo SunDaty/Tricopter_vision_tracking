@@ -81,6 +81,8 @@ class TargetTracker:
         reacquire_hist_min_corr: float = 0.45,
         reacquire_grace_s: float = 0.08,
         single_person_fallback: bool = True,
+        yaw_ff: float = 0.0,
+        yaw_ff_deadband_deg_s: float = 2.5,
         controller: str = "pd",
         mpc_cfg: Optional[dict] = None,
     ):
@@ -102,8 +104,10 @@ class TargetTracker:
 
         self.dist_kp = dist_kp
         self.dist_deadband_ratio = dist_deadband_ratio
-        self.min_vx = min_vx
-        self.max_vx = max_vx
+        self.max_vx = max(0.0, float(max_vx))
+        self.min_vx = max(0.0, min(float(min_vx), self.max_vx))
+        self.yaw_ff = max(0.0, float(yaw_ff))
+        self.yaw_ff_deadband_deg_s = max(0.0, float(yaw_ff_deadband_deg_s))
         self.max_vx_accel = max_vx_accel
         self.max_vx_decel = max_vx_decel
         self.height_ema_alpha = height_ema_alpha
@@ -722,7 +726,8 @@ class TargetTracker:
             if 0.02 <= dt_obs <= 1.0:
                 max_omega = math.radians(30.0)
                 omega_inst = max(-max_omega, min(max_omega, d_theta / dt_obs))
-                self._omega_person = 0.3 * omega_inst + 0.7 * self._omega_person
+                alpha_omega = 1.0 - math.exp(-dt_obs / 0.30)
+                self._omega_person = alpha_omega * omega_inst + (1.0 - alpha_omega) * self._omega_person
             self._theta_target = self._theta_target + self.bearing_ema_alpha * d_theta
         self._last_theta_time = current_time
 
@@ -740,6 +745,16 @@ class TargetTracker:
             pd_raw = 0.0
         else:
             pd_raw = self.yaw_pid.compute(eff_err, now=current_time)
+            if has_telem and self.yaw_ff > 0.0:
+                omega_deg_s = math.degrees(self._omega_person)
+                if abs(omega_deg_s) > self.yaw_ff_deadband_deg_s:
+                    eff_omega = math.copysign(
+                        abs(omega_deg_s) - self.yaw_ff_deadband_deg_s,
+                        omega_deg_s,
+                    )
+                    ff_cap = 0.6 * self.max_yaw_rate
+                    ff_deg_s = max(-ff_cap, min(ff_cap, self.yaw_ff * eff_omega))
+                    pd_raw = max(-self.max_yaw_rate, min(self.max_yaw_rate, pd_raw + ff_deg_s))
 
         in_db = self.yaw_deadband.in_deadband
         e_mpc_deg = 0.0 if in_db else float(self.last_error_deg_now)

@@ -33,6 +33,7 @@ class DroneTrackerApp:
         trk_cfg = config["tracker"]
         mav_cfg = config["mavlink"]
         telem_cfg = config.get("telemetry", {})
+        metrics_cfg = config.get("metrics", {})
         web_cfg = config["web"]
         loop_cfg = config["loop"]
 
@@ -122,10 +123,14 @@ class DroneTrackerApp:
             reacquire_hist_min_corr=float(reacq_cfg.get("hist_min_corr", 0.45)),
             reacquire_grace_s=float(reacq_cfg.get("grace_s", 0.08)),
             single_person_fallback=bool(reacq_cfg.get("single_person_fallback", True)),
+            bearing_ema_alpha=float(trk_cfg.get("bearing_ema_alpha", 0.55)),
+            yaw_ff=float(trk_cfg.get("yaw_ff", 0.0)),
+            yaw_ff_deadband_deg_s=float(trk_cfg.get("yaw_ff_deadband_deg_s", 2.5)),
             controller=str(trk_cfg.get("controller", "pd")),
             mpc_cfg=trk_cfg.get("mpc"),
         )
 
+        metrics_guided_only = bool(metrics_cfg.get("guided_only", False)) and not bool(mav_cfg["dry_run"])
         if debug:
             if debug_dir is None:
                 debug_dir = str(PROJECT_ROOT / "logs" / time.strftime("%Y%m%d_%H%M%S"))
@@ -136,9 +141,11 @@ class DroneTrackerApp:
                 hfov_deg=self.hfov_deg,
                 frame_width=self.frame_width,
                 clock_sync=self._clock_sync,
+                guided_only=metrics_guided_only,
             )
             self.mavlink.on_attitude = self.metrics.on_attitude
-            print(f"[*] [DEBUG] Ghi metrics vào: {debug_dir}")
+            mode_tag = " (CHỈ GHI KHI GUIDED)" if metrics_guided_only else ""
+            print(f"[*] [DEBUG] Ghi metrics vào: {debug_dir}{mode_tag}")
 
         self.mavlink.connect()
         self._was_guided = self.mavlink.is_guided
@@ -169,6 +176,13 @@ class DroneTrackerApp:
             self.web_server.start()
 
         # 4. Khởi tạo nguồn Camera (PiCameraV3, GazeboCamera, hoặc MockCamera)
+        raw_sensor_size = cam_cfg.get("sensor_size", (2304, 1296))
+        sensor_size = (
+            (int(raw_sensor_size[0]), int(raw_sensor_size[1]))
+            if raw_sensor_size is not None
+            else None
+        )
+        raw_cap_timeout = cam_cfg.get("capture_timeout", 0.5)
         self.camera = create_camera(
             mode=self.mode,
             image_topic=str(cam_cfg.get("topic", "/camera/image_raw")),
@@ -180,6 +194,9 @@ class DroneTrackerApp:
             ae_exposure_mode=str(cam_cfg.get("ae_exposure_mode", "short")),
             af_mode=str(cam_cfg.get("af_mode", "manual")),
             lens_position=float(cam_cfg.get("lens_position", 0.3)),
+            sensor_size=sensor_size,
+            queue=bool(cam_cfg.get("queue", False)),
+            capture_timeout=(float(raw_cap_timeout) if raw_cap_timeout is not None else None),
         )
         self.camera.start()
 
@@ -224,7 +241,7 @@ class DroneTrackerApp:
             f"  Bù trễ: {self.tracker.latency_comp} | Bù ego-motion: {self.ego_motion_comp} | "
             f"COAST: {self.tracker.coast_timeout:.1f}s | Lost: {self.tracker.lost_timeout:.1f}s | "
             f"RE-ACQ: {self.tracker.reacquire_enabled}\n"
-            f"  HUD: {self.visualizer.hud_mode} | Log định kỳ: "
+            f"  HUD: {self.visualizer.hud_mode} | Auto-lock: {self.tracker.auto_lock} | Log định kỳ: "
             f"{'TẮT' if self.visualizer.terminal_log_interval <= 0 else f'{self.visualizer.terminal_log_interval}s'}"
         )
 
@@ -237,17 +254,36 @@ class DroneTrackerApp:
             cv2.setMouseCallback(WINDOW_NAME, self._on_mouse_click)
 
         self._run_start_time = time.monotonic()
+        self._was_guided = self.mavlink.is_guided
+        if self.metrics is not None and self.metrics.guided_only:
+            self.metrics.set_recording(self._was_guided, now=self._run_start_time)
+            if self._was_guided:
+                print("[*] [DEBUG] Đang ở chế độ GUIDED -> BẮT ĐẦU ghi metrics.")
+            else:
+                print(
+                    f"[*] [DEBUG] Chế độ chỉ đo khi GUIDED: đang tạm dừng "
+                    f"(hiện tại: {self.mavlink.flight_mode}), chờ chuyển sang GUIDED..."
+                )
 
         try:
             while True:
                 self.mavlink.send_heartbeat_if_needed()
 
-                # Reset bộ giới hạn gia tốc yaw khi drone vừa chuyển vào chế độ GUIDED
+                # Reset bộ điều khiển và bật/tắt ghi metrics khi chuyển chế độ GUIDED
                 cur_guided = self.mavlink.is_guided
-                if cur_guided and not self._was_guided:
-                    with self._tracker_lock:
-                        self.tracker.reset_controllers_on_mode_entry()
-                    print(f"[*] [MODE] Đã chuyển sang {self.mavlink.flight_mode} -> reset trạng thái lệnh yaw.")
+                if cur_guided != self._was_guided:
+                    if cur_guided:
+                        with self._tracker_lock:
+                            self.tracker.reset_controllers_on_mode_entry()
+                        print(f"[*] [MODE] Đã chuyển sang {self.mavlink.flight_mode} -> reset trạng thái điều khiển.")
+                        if self.metrics is not None and self.metrics.set_recording(True):
+                            print("[*] [DEBUG] Đã vào GUIDED -> BẮT ĐẦU ghi metrics.")
+                    else:
+                        if self.metrics is not None and self.metrics.set_recording(False):
+                            print(
+                                f"[*] [DEBUG] Rời GUIDED (mode={self.mavlink.flight_mode}) "
+                                "-> TẠM DỪNG ghi metrics."
+                            )
                 self._was_guided = cur_guided
 
                 frame = self.camera.read_frame()
@@ -338,6 +374,7 @@ class DroneTrackerApp:
                         pitch_att_deg=self.mavlink.last_pitch_deg,
                         ctrl_mode=ctrl_mode,
                         mpc_ms=mpc_ms,
+                        flight_mode=self.mavlink.flight_mode,
                     )
                     if need_draw and self.visualizer.hud_mode == "full" and self.show_debug:
                         debug_lines = self.metrics.hud_lines()
@@ -370,6 +407,7 @@ class DroneTrackerApp:
                         is_armed=self.mavlink.is_armed,
                         ctrl_mode=ctrl_mode,
                         mpc_solve_ms=mpc_ms,
+                        is_recording=(self.metrics.is_recording if self.metrics is not None else False),
                     )
                     self.visualizer.log_to_terminal(stats)
                     if need_draw:

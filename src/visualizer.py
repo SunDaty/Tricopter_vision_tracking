@@ -33,6 +33,7 @@ class TelemetryStats:
     is_armed: bool = False
     ctrl_mode: str = "PD"
     mpc_solve_ms: float = 0.0
+    is_recording: bool = False
 
 class TrackingVisualizer:
     """
@@ -308,6 +309,15 @@ class TrackingVisualizer:
         else:
             status = f"{stats.state} #{stats.locked_id} ({stats.occlusion_elapsed_s:.1f}s)"
             s_color = (0, 165, 255)
+
+        if stats.ctrl_mode and stats.ctrl_mode != "PD":
+            status = f"{status} [{stats.ctrl_mode}]"
+
+        if stats.flight_mode and stats.flight_mode != "UNKNOWN":
+            tag = f"{stats.flight_mode} REC" if stats.is_recording else stats.flight_mode
+            status = f"[{tag}] {status}"
+        elif stats.is_recording:
+            status = f"[REC] {status}"
 
         (tw, th), _ = cv2.getTextSize(status, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
         cv2.rectangle(frame, (4, 4), (14 + tw, 14 + th), (20, 20, 20), -1)
