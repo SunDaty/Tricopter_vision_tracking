@@ -1,9 +1,8 @@
-# Tricopter Vision Tracking
+#     Tricopter Vision Tracking
 
 Real-time human detection, tracking, and autonomous visual servoing for an **ArduPilot / Pixhawk 6C Tricopter UAV**. One unified Python codebase runs on both **Gazebo + ArduPilot SITL** (simulation) and **Raspberry Pi 5 + Camera Module v3** (real flight) using YAML profiles.
 
 - **Flight Test Videos (Google Drive):** [Watch Demo & Flight Tests](https://drive.google.com/drive/folders/1f2KwQeYLnMiEzKlcAUKzt038kGI_DWVC?usp=drive_link)
-- **System Modules & Developer Reference:** [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ---
 
